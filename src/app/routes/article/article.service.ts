@@ -1,4 +1,5 @@
 import slugify from 'slugify';
+import type { Prisma } from '@prisma/client';
 import prisma from '../../../prisma/prisma-client';
 import HttpException from '../../models/http-exception.model';
 import profileMapper from '../profile/profile.utils';
@@ -168,7 +169,9 @@ export const createArticle = async (article: any, id: number) => {
   }
 
   if (!description) {
-    throw new HttpException(422, { errors: { description: ["can't be blank"] } });
+    throw new HttpException(422, {
+      errors: { description: ["can't be blank"] },
+    });
   }
 
   if (!body) {
@@ -273,8 +276,11 @@ export const getArticle = async (slug: string, id?: number) => {
   return articleMapper(article, id);
 };
 
-const disconnectArticlesTags = async (slug: string) => {
-  await prisma.article.update({
+const disconnectArticlesTags = async (
+  tx: Prisma.TransactionClient,
+  slug: string
+) => {
+  await tx.article.update({
     where: {
       slug,
     },
@@ -284,6 +290,27 @@ const disconnectArticlesTags = async (slug: string) => {
       },
     },
   });
+};
+
+const isRetryableTransactionError = (error: any) =>
+  error?.code === 'P2034' || error?.code === '40001' || error?.code === '40P01';
+
+const transactionWithRetry = async <T>(
+  operation: (tx: Prisma.TransactionClient) => Promise<T>
+): Promise<T> => {
+  const maxAttempts = 3;
+
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await prisma.$transaction(operation);
+    } catch (error) {
+      if (!isRetryableTransactionError(error) || attempt >= maxAttempts) {
+        throw error;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, attempt * 10));
+    }
+  }
 };
 
 export const updateArticle = async (article: any, slug: string, id: number) => {
@@ -332,51 +359,59 @@ export const updateArticle = async (article: any, slug: string, id: number) => {
     }
   }
 
-  const tagList =
-    Array.isArray(article.tagList) && article.tagList?.length
-      ? article.tagList.map((tag: string) => ({
-          create: { name: tag },
-          where: { name: tag },
-        }))
-      : [];
+  const replaceTags = Array.isArray(article.tagList);
+  const tags = replaceTags
+    ? article.tagList.map((tag: string) => ({
+        create: { name: tag },
+        where: { name: tag },
+      }))
+    : [];
 
-  await disconnectArticlesTags(slug);
+  const updatedArticle = await transactionWithRetry(async (tx) => {
+    if (replaceTags) {
+      await disconnectArticlesTags(tx, slug);
+    }
 
-  const updatedArticle = await prisma.article.update({
-    where: {
-      slug,
-    },
-    data: {
-      ...(article.title ? { title: article.title } : {}),
-      ...(article.body ? { body: article.body } : {}),
-      ...(article.description ? { description: article.description } : {}),
-      ...(newSlug ? { slug: newSlug } : {}),
-      updatedAt: new Date(),
-      tagList: {
-        connectOrCreate: tagList,
+    return tx.article.update({
+      where: {
+        slug,
       },
-    },
-    include: {
-      tagList: {
-        select: {
-          name: true,
+      data: {
+        ...(article.title ? { title: article.title } : {}),
+        ...(article.body ? { body: article.body } : {}),
+        ...(article.description ? { description: article.description } : {}),
+        ...(newSlug ? { slug: newSlug } : {}),
+        ...(tags.length
+          ? {
+              tagList: {
+                connectOrCreate: tags,
+              },
+            }
+          : {}),
+        updatedAt: new Date(),
+      },
+      include: {
+        tagList: {
+          select: {
+            name: true,
+          },
+        },
+        author: {
+          select: {
+            username: true,
+            bio: true,
+            image: true,
+            followedBy: true,
+          },
+        },
+        favoritedBy: true,
+        _count: {
+          select: {
+            favoritedBy: true,
+          },
         },
       },
-      author: {
-        select: {
-          username: true,
-          bio: true,
-          image: true,
-          followedBy: true,
-        },
-      },
-      favoritedBy: true,
-      _count: {
-        select: {
-          favoritedBy: true,
-        },
-      },
-    },
+    });
   });
 
   return articleMapper(updatedArticle, id);
@@ -463,7 +498,9 @@ export const getCommentsByArticle = async (slug: string, id?: number) => {
       username: comment.author.username,
       bio: comment.author.bio,
       image: comment.author.image,
-      following: comment.author.followedBy.some((follow: any) => follow.id === id),
+      following: comment.author.followedBy.some(
+        (follow: any) => follow.id === id
+      ),
     },
   }));
 
@@ -519,7 +556,9 @@ export const addComment = async (body: string, slug: string, id: number) => {
       username: comment.author.username,
       bio: comment.author.bio,
       image: comment.author.image,
-      following: comment.author.followedBy.some((follow: any) => follow.id === id),
+      following: comment.author.followedBy.some(
+        (follow: any) => follow.id === id
+      ),
     },
   };
 };
@@ -598,7 +637,9 @@ export const favoriteArticle = async (slugPayload: string, id: number) => {
     ...article,
     author: profileMapper(article.author, id),
     tagList: article?.tagList.map((tag: Tag) => tag.name),
-    favorited: article.favoritedBy.some((favorited: any) => favorited.id === id),
+    favorited: article.favoritedBy.some(
+      (favorited: any) => favorited.id === id
+    ),
     favoritesCount: _count?.favoritedBy,
   };
 
@@ -644,7 +685,9 @@ export const unfavoriteArticle = async (slugPayload: string, id: number) => {
     ...article,
     author: profileMapper(article.author, id),
     tagList: article?.tagList.map((tag: Tag) => tag.name),
-    favorited: article.favoritedBy.some((favorited: any) => favorited.id === id),
+    favorited: article.favoritedBy.some(
+      (favorited: any) => favorited.id === id
+    ),
     favoritesCount: _count?.favoritedBy,
   };
 
